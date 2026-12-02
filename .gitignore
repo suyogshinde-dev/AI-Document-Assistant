@@ -1,0 +1,50 @@
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Environment variables and private credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+
+# Python cache and build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Django local artifacts
+db.sqlite3
+staticfiles/
+*.log
+
+# Uploaded documents and local vector indexes
+backend/media/
+media/
+*.pdf
+backend/vectorstore/
+vectorstore/
+faiss_index/
+*.faiss
+
+# Frontend dependencies and build artifacts
+node_modules/
+dist/
+dist-ssr/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
