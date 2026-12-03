@@ -6,6 +6,25 @@ Built for lightweight local hardware (tested for 16 GB RAM and 4 GB VRAM laptops
 
 ---
 
+## Screenshots
+
+### Dashboard Overview
+Full workspace with the dark navy header, uploaded document list, and live RAG Q&A chat:
+
+![AI Document Assistant Dashboard](screenshots/dashboard.png)
+
+### PDF Upload & Document Management
+Drag-and-drop PDF upload (`<= 10 MB`), optional title input, and document processing cards (`Pages` and `Chunks`):
+
+![PDF Upload and Document Processing](screenshots/pdf-upload.png)
+
+### RAG Answer & Expandable Source Citations
+Grounded answers from `qwen3:1.7b` paired with expandable document title and page-level source excerpts:
+
+![RAG Answer with Source Citations](screenshots/rag-answer-citations.png)
+
+---
+
 ## Key Features
 
 - **PDF Upload & Validation**: Accepts `.pdf` files up to **10 MB** with extension, size, and `%PDF-` magic-header validation, plus handling for image-only/blank PDFs (`no_text`) and unreadable files (`failed`).
@@ -13,33 +32,6 @@ Built for lightweight local hardware (tested for 16 GB RAM and 4 GB VRAM laptops
 - **Local Semantic Indexing (FAISS + Ollama)**: Embeds document chunks in batches using Ollama's `/api/embed` endpoint with **`nomic-embed-text`** and stores a normalized `IndexFlatIP` cosine-similarity index locally (`chunks.faiss` + `chunk_ids.json`).
 - **Grounded Question Answering & Citations**: Retrieves the top matching chunks from FAISS (globally or scoped to a selected `document_id`) and prompts **`qwen3:1.7b`** via Ollama's `/api/generate` endpoint to answer strictly from the retrieved context—returning the answer alongside document title, page number, and expandable source excerpts.
 - **SaaS-Style Dashboard UI**: Responsive React + Vite interface with drag-and-drop PDF upload, document management list with refresh & selection, suggested question chips, chat bubbles, loading states, and collapsible citations.
-
----
-
-## Screenshots
-
-> Add your screenshots to the `screenshots/` folder at the repository root using the filenames below so they render automatically on GitHub.
-
-### Dashboard Overview
-![AI Document Assistant Dashboard](screenshots/dashboard.png)
-
-### PDF Upload & Document List
-![PDF Upload and Document Processing](screenshots/pdf-upload.png)
-
-### RAG Answer & Source Citations
-![RAG Answer with Source Citations](screenshots/rag-answer-citations.png)
-
-<details>
-<summary>How to capture these screenshots from the running app</summary>
-
-1. Start both the Django backend (`python manage.py runserver`) and the Vite frontend (`npm run dev`), then open `http://localhost:5173`.
-2. Create a `screenshots/` folder in the project root (`mkdir screenshots`).
-3. Capture:
-   - `screenshots/dashboard.png` — Full dashboard view with an uploaded document and an active Q&A conversation.
-   - `screenshots/pdf-upload.png` — Left panel showing a completed PDF upload banner and document metadata card (`Pages` and `Chunks`).
-   - `screenshots/rag-answer-citations.png` — Right chat panel showing an answer from `Assistant (qwen3:1.7b)` with an expanded source citation under **Sources**.
-
-</details>
 
 ---
 
@@ -103,6 +95,10 @@ flowchart LR
 AI-Document-Assistant/
 ├── .gitignore
 ├── README.md
+├── screenshots/
+│   ├── dashboard.png
+│   ├── pdf-upload.png
+│   └── rag-answer-citations.png
 ├── backend/
 │   ├── .env.example
 │   ├── manage.py
@@ -175,7 +171,7 @@ AI-Document-Assistant/
 ### 1. Clone the Repository
 
 ```powershell
-git clone <your-repo-url>
+git clone https://github.com/suyogshinde-dev/AI-Document-Assistant.git
 cd AI-Document-Assistant
 ```
 
