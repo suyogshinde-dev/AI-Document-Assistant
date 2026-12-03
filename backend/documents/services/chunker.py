@@ -136,4 +136,8 @@ def save_document_chunks(
             )
             for item in chunk_items
         ]
-        return DocumentChunk.objects.bulk_create(chunk_objects)
+        DocumentChunk.objects.bulk_create(chunk_objects)
+        # Re-query so primary keys are populated on backends like MySQL where bulk_create omits IDs.
+        return list(
+            DocumentChunk.objects.filter(document=document).order_by('chunk_index')
+        )

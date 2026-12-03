@@ -8,6 +8,7 @@ from rest_framework.parsers import FormParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from chat.services.suggestions import invalidate_document_suggestions
 from documents.models import Document
 from documents.serializers import (
     DocumentResponseSerializer,
@@ -25,6 +26,8 @@ from documents.services.pdf_extractor import PDFExtractionError, extract_text_fr
 from documents.services.vector_store import (
     EmptyVectorIndexError,
     VectorStoreError,
+    add_chunks_to_index,
+    remove_chunks_from_index,
     search_similar_chunks,
 )
 
@@ -112,16 +115,59 @@ class DocumentUploadView(APIView):
 
         with transaction.atomic():
             document.extracted_text = result.text
-            document.status = Document.ProcessingStatus.COMPLETED
             document.error_message = ''
             document.save(
-                update_fields=['extracted_text', 'page_count', 'status', 'error_message']
+                update_fields=['extracted_text', 'page_count', 'error_message']
             )
-            save_document_chunks(document, result.pages)
+            created_chunks = save_document_chunks(document, result.pages)
+
+        try:
+            index_result = add_chunks_to_index(created_chunks)
+        except (OllamaUnavailableError, EmbeddingModelNotFoundError) as exc:
+            document.status = Document.ProcessingStatus.FAILED
+            document.error_message = str(exc)
+            document.save(update_fields=['status', 'error_message'])
+            return Response(
+                {
+                    'message': 'PDF text and chunks were saved, but automatic FAISS indexing failed.',
+                    'error': str(exc),
+                    'document': DocumentResponseSerializer(document).data,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except EmbeddingServiceError as exc:
+            document.status = Document.ProcessingStatus.FAILED
+            document.error_message = str(exc)
+            document.save(update_fields=['status', 'error_message'])
+            return Response(
+                {
+                    'message': 'PDF text and chunks were saved, but embedding generation failed.',
+                    'error': str(exc),
+                    'document': DocumentResponseSerializer(document).data,
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except VectorStoreError as exc:
+            document.status = Document.ProcessingStatus.FAILED
+            document.error_message = str(exc)
+            document.save(update_fields=['status', 'error_message'])
+            return Response(
+                {
+                    'message': 'PDF text and chunks were saved, but updating the FAISS index failed.',
+                    'error': str(exc),
+                    'document': DocumentResponseSerializer(document).data,
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        document.status = Document.ProcessingStatus.COMPLETED
+        document.error_message = ''
+        document.save(update_fields=['status', 'error_message'])
 
         return Response(
             {
-                'message': 'PDF uploaded, text extracted, and chunks stored successfully.',
+                'message': 'PDF uploaded, text extracted, chunks stored, and indexed successfully.',
+                'indexed_chunks': index_result.chunks_indexed,
                 'document': DocumentResponseSerializer(document).data,
             },
             status=status.HTTP_201_CREATED,
@@ -194,6 +240,69 @@ class DocumentSearchView(APIView):
                 'top_k': top_k,
                 'results_count': len(results),
                 'results': SemanticSearchResultSerializer(results, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class DocumentDetailView(APIView):
+    """Delete an uploaded document, its chunks, stored PDF file, and FAISS index entries."""
+
+    def delete(self, request, document_id: str):
+        try:
+            doc_id = int(document_id)
+            if doc_id < 1:
+                raise ValueError
+        except (TypeError, ValueError):
+            return Response(
+                {
+                    'message': 'Invalid document ID.',
+                    'error': 'Document ID must be a positive integer.',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            document = Document.objects.get(id=doc_id)
+        except Document.DoesNotExist:
+            return Response(
+                {
+                    'message': 'Document not found.',
+                    'error': f'Document with id {doc_id} was not found.',
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        doc_title = document.title or document.file.name
+        chunk_ids = set(document.chunks.values_list('id', flat=True))
+        file_name = document.file.name if document.file else ''
+        file_storage = document.file.storage if document.file else None
+
+        with transaction.atomic():
+            document.delete()
+
+        try:
+            removed_vectors = remove_chunks_from_index(chunk_ids)
+        except VectorStoreError as exc:
+            return Response(
+                {
+                    'message': 'Document was deleted from the database, but updating the FAISS index failed.',
+                    'error': str(exc),
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
+
+        if file_name and file_storage and file_storage.exists(file_name):
+            file_storage.delete(file_name)
+
+        invalidate_document_suggestions(doc_id)
+
+        return Response(
+            {
+                'message': f"Document '{doc_title}' deleted successfully.",
+                'deleted_document_id': doc_id,
+                'deleted_chunks_count': len(chunk_ids),
+                'removed_vectors_count': removed_vectors,
             },
             status=status.HTTP_200_OK,
         )

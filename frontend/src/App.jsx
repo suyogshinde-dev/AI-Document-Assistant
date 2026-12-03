@@ -11,7 +11,7 @@ function App() {
   const [isLoadingDocuments, setIsLoadingDocuments] = useState(true);
   const [documentsError, setDocumentsError] = useState('');
 
-  const loadDocuments = useCallback(async () => {
+  const loadDocuments = useCallback(async (autoSelectFirst = true) => {
     setIsLoadingDocuments(true);
     setDocumentsError('');
 
@@ -21,6 +21,9 @@ function App() {
       setSelectedDocumentId((currentId) => {
         if (currentId && docs.some((doc) => String(doc.id) === currentId)) {
           return currentId;
+        }
+        if (!autoSelectFirst) {
+          return '';
         }
         const firstReadyDoc = docs.find((doc) => doc.status === 'completed');
         return firstReadyDoc ? String(firstReadyDoc.id) : '';
@@ -33,7 +36,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    loadDocuments();
+    loadDocuments(true);
   }, [loadDocuments]);
 
   function handleDocumentUploaded(newDocument) {
@@ -52,6 +55,13 @@ function App() {
     }
   }
 
+  async function handleDocumentDeleted(deletedDocumentId) {
+    if (String(selectedDocumentId) === String(deletedDocumentId)) {
+      setSelectedDocumentId('');
+    }
+    await loadDocuments(false);
+  }
+
   return (
     <div className="app-shell">
       <Header />
@@ -63,8 +73,9 @@ function App() {
             onSelectDocument={setSelectedDocumentId}
             isLoadingDocuments={isLoadingDocuments}
             documentsError={documentsError}
-            onRefreshDocuments={loadDocuments}
+            onRefreshDocuments={() => loadDocuments(true)}
             onDocumentUploaded={handleDocumentUploaded}
+            onDocumentDeleted={handleDocumentDeleted}
           />
           <ChatSection
             documents={documents}

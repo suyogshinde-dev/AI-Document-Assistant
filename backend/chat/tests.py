@@ -20,6 +20,11 @@ from chat.services.llm import (
     LLMUnavailableError,
     generate_answer,
 )
+from chat.services.suggestions import (
+    FALLBACK_QUESTIONS,
+    PERMANENT_SUGGESTION,
+    clear_suggestions_cache,
+)
 from documents.models import Document, DocumentChunk
 from documents.services.vector_store import EmptyVectorIndexError, SearchResult
 
@@ -301,3 +306,106 @@ class AskQuestionAPITests(APITestCase):
         )
         self.assertEqual(response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
         self.assertIn('qwen3:1.7b', response.data['error'])
+
+
+class SuggestedQuestionsAPITests(APITestCase):
+    """Test suite for GET /api/chat/suggestions/ using mocked Ollama responses."""
+
+    def setUp(self):
+        clear_suggestions_cache()
+        self.suggestions_url = reverse('chat:chat-suggestions')
+        self.temp_media_dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        clear_suggestions_cache()
+        shutil.rmtree(self.temp_media_dir, ignore_errors=True)
+
+    def _create_document(self, title: str, extracted_text: str, doc_status: str = Document.ProcessingStatus.COMPLETED) -> Document:
+        with override_settings(MEDIA_ROOT=self.temp_media_dir):
+            return Document.objects.create(
+                title=title,
+                file=SimpleUploadedFile('sample.pdf', _build_dummy_pdf(), content_type='application/pdf'),
+                status=doc_status,
+                page_count=2,
+                extracted_text=extracted_text,
+            )
+
+    @patch('chat.services.llm.requests.post')
+    def test_generates_document_specific_questions_and_keeps_summary_chip(self, mock_post):
+        doc = self._create_document(
+            'MySQL Guide',
+            'In MySQL, B-Tree indexes speed up WHERE filters and JOIN operations. '
+            'Docker multi-stage builds keep production container images compact.',
+        )
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            'model': 'qwen3:1.7b',
+            'response': '["How do B-Tree indexes speed up MySQL queries?", "Why use Docker multi-stage builds?"]',
+        }
+        mock_post.return_value = mock_resp
+
+        response = self.client.get(f'{self.suggestions_url}?document_id={doc.id}')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['document_id'], doc.id)
+        self.assertFalse(response.data['used_fallback'])
+        self.assertEqual(
+            response.data['suggestions'],
+            [
+                'How do B-Tree indexes speed up MySQL queries?',
+                'Why use Docker multi-stage builds?',
+                PERMANENT_SUGGESTION,
+            ],
+        )
+
+        # Second call for the same document should reuse cache without another Ollama call.
+        cached_response = self.client.get(f'{self.suggestions_url}?document_id={doc.id}')
+        self.assertEqual(cached_response.status_code, status.HTTP_200_OK)
+        self.assertEqual(cached_response.data['suggestions'], response.data['suggestions'])
+        mock_post.assert_called_once()
+
+    def test_insufficient_text_returns_fallback_questions_with_summary(self):
+        doc = self._create_document('Tiny PDF', 'Too short.')
+
+        response = self.client.get(f'{self.suggestions_url}?document_id={doc.id}')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.data['used_fallback'])
+        self.assertEqual(
+            response.data['suggestions'],
+            [FALLBACK_QUESTIONS[0], FALLBACK_QUESTIONS[1], PERMANENT_SUGGESTION],
+        )
+
+    @patch(
+        'chat.services.llm.requests.post',
+        side_effect=requests.ConnectionError('Connection refused'),
+    )
+    def test_ollama_failure_falls_back_cleanly(self, _mock_post):
+        doc = self._create_document(
+            'AI Guide',
+            'Retrieval-Augmented Generation combines dense FAISS vector search with local LLMs '
+            'to answer questions accurately from private PDF files.',
+        )
+
+        response = self.client.get(f'{self.suggestions_url}?document_id={doc.id}')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertTrue(response.data['used_fallback'])
+        self.assertEqual(response.data['suggestions'][-1], PERMANENT_SUGGESTION)
+        self.assertEqual(len(response.data['suggestions']), 3)
+
+    def test_all_documents_mode_without_documents_returns_fallback(self):
+        response = self.client.get(self.suggestions_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertIsNone(response.data['document_id'])
+        self.assertTrue(response.data['used_fallback'])
+        self.assertEqual(response.data['suggestions'][-1], PERMANENT_SUGGESTION)
+
+    def test_invalid_or_missing_document_id_returns_error(self):
+        bad_res = self.client.get(f'{self.suggestions_url}?document_id=abc')
+        self.assertEqual(bad_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        missing_res = self.client.get(f'{self.suggestions_url}?document_id=99999')
+        self.assertEqual(missing_res.status_code, status.HTTP_404_NOT_FOUND)

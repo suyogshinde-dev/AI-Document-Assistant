@@ -32,7 +32,13 @@ from documents.services.embeddings import (
     generate_embeddings,
 )
 from documents.services.pdf_extractor import PageText
-from documents.services.vector_store import INDEX_FILENAME, MAPPING_FILENAME
+from documents.services.vector_store import (
+    INDEX_FILENAME,
+    MAPPING_FILENAME,
+    EmptyVectorIndexError,
+    add_chunks_to_index,
+    search_similar_chunks,
+)
 from documents.validators import MAX_PDF_SIZE_BYTES
 
 
@@ -48,6 +54,30 @@ def build_pdf_bytes(pages_text: list[str] | None = None) -> bytes:
     pdf_bytes = pdf_doc.tobytes()
     pdf_doc.close()
     return pdf_bytes
+
+
+def _fake_topic_vector(text: str) -> list[float]:
+    """Return a deterministic 4D vector for mocked Ollama embedding tests."""
+    lowered = text.lower()
+    if 'rag' in lowered or 'retrieval' in lowered or 'faiss' in lowered:
+        return [1.0, 0.1, 0.0, 0.0]
+    if 'machine learning' in lowered or 'supervised' in lowered:
+        return [0.0, 1.0, 0.1, 0.0]
+    if 'natural language' in lowered or 'nlp' in lowered:
+        return [0.0, 0.1, 1.0, 0.0]
+    return [0.0, 0.0, 0.1, 1.0]
+
+
+def _mock_ollama_embed_response(url, json=None, timeout=60):
+    """Simulate Ollama `/api/embed` HTTP 200 responses without network calls."""
+    inputs = (json or {}).get('input', [])
+    response = MagicMock()
+    response.status_code = 200
+    response.json.return_value = {
+        'model': (json or {}).get('model', 'nomic-embed-text'),
+        'embeddings': [_fake_topic_vector(item) for item in inputs],
+    }
+    return response
 
 
 class TextChunkingServiceTests(TestCase):
@@ -141,12 +171,15 @@ class DocumentUploadAPITests(APITestCase):
 
     def setUp(self):
         self.temp_media_dir = tempfile.mkdtemp()
+        self.temp_vectorstore_dir = tempfile.mkdtemp()
         self.upload_url = reverse('documents:document-upload')
 
     def tearDown(self):
         shutil.rmtree(self.temp_media_dir, ignore_errors=True)
+        shutil.rmtree(self.temp_vectorstore_dir, ignore_errors=True)
 
-    def test_upload_valid_multipage_pdf_extracts_and_stores_chunks(self):
+    @patch('documents.services.embeddings.requests.post', side_effect=_mock_ollama_embed_response)
+    def test_upload_valid_multipage_pdf_extracts_and_stores_chunks(self, _mock_post):
         long_page_one = ' '.join(f'alpha{i:04d}' for i in range(130))  # > 800 chars -> 2 chunks
         page_two = 'Second page summary text for RAG.'
         pdf_bytes = build_pdf_bytes([long_page_one, page_two])
@@ -156,7 +189,10 @@ class DocumentUploadAPITests(APITestCase):
             content_type='application/pdf',
         )
 
-        with override_settings(MEDIA_ROOT=self.temp_media_dir):
+        with override_settings(
+            MEDIA_ROOT=self.temp_media_dir,
+            VECTORSTORE_DIR=Path(self.temp_vectorstore_dir),
+        ):
             response = self.client.post(
                 self.upload_url,
                 {'title': 'Sample Notes', 'file': uploaded},
@@ -164,6 +200,7 @@ class DocumentUploadAPITests(APITestCase):
             )
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data['indexed_chunks'], 3)
         self.assertEqual(response.data['document']['status'], Document.ProcessingStatus.COMPLETED)
         self.assertEqual(response.data['document']['page_count'], 2)
         self.assertEqual(response.data['document']['chunk_count'], 3)
@@ -177,6 +214,200 @@ class DocumentUploadAPITests(APITestCase):
         self.assertEqual([c.chunk_index for c in chunks], [0, 1, 2])
         self.assertEqual([c.page_number for c in chunks], [1, 1, 2])
         self.assertIn('Second page summary text for RAG.', chunks[2].text)
+
+        # First upload should automatically create the FAISS index and mapping.
+        index_path = Path(self.temp_vectorstore_dir) / INDEX_FILENAME
+        mapping_path = Path(self.temp_vectorstore_dir) / MAPPING_FILENAME
+        self.assertTrue(index_path.exists())
+        self.assertTrue(mapping_path.exists())
+
+        mapping = json.loads(mapping_path.read_text(encoding='utf-8'))
+        self.assertEqual(mapping['chunk_ids'], [c.id for c in chunks])
+
+        with override_settings(VECTORSTORE_DIR=Path(self.temp_vectorstore_dir)):
+            hits = search_similar_chunks('RAG summary', top_k=3)
+        self.assertEqual(len(hits), 3)
+
+    @patch('documents.services.embeddings.requests.post', side_effect=_mock_ollama_embed_response)
+    def test_incremental_second_upload_preserves_existing_vectors(self, _mock_post):
+        first_pdf = SimpleUploadedFile(
+            'ml_notes.pdf',
+            build_pdf_bytes(['Machine learning uses supervised learning algorithms.']),
+            content_type='application/pdf',
+        )
+        second_pdf = SimpleUploadedFile(
+            'rag_notes.pdf',
+            build_pdf_bytes(['Retrieval-Augmented Generation retrieves context via FAISS.']),
+            content_type='application/pdf',
+        )
+
+        with override_settings(
+            MEDIA_ROOT=self.temp_media_dir,
+            VECTORSTORE_DIR=Path(self.temp_vectorstore_dir),
+        ):
+            res_one = self.client.post(
+                self.upload_url,
+                {'title': 'ML Notes', 'file': first_pdf},
+                format='multipart',
+            )
+            res_two = self.client.post(
+                self.upload_url,
+                {'title': 'RAG Notes', 'file': second_pdf},
+                format='multipart',
+            )
+
+        self.assertEqual(res_one.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(res_two.status_code, status.HTTP_201_CREATED)
+
+        doc_one_id = res_one.data['document']['id']
+        doc_two_id = res_two.data['document']['id']
+        expected_ids = list(
+            DocumentChunk.objects.filter(document_id__in=[doc_one_id, doc_two_id])
+            .order_by('id')
+            .values_list('id', flat=True)
+        )
+
+        mapping = json.loads(
+            (Path(self.temp_vectorstore_dir) / MAPPING_FILENAME).read_text(encoding='utf-8')
+        )
+        self.assertEqual(mapping['chunk_ids'], expected_ids)
+
+        with override_settings(VECTORSTORE_DIR=Path(self.temp_vectorstore_dir)):
+            rag_hits = search_similar_chunks('FAISS retrieval', top_k=2, document_id=doc_two_id)
+            ml_hits = search_similar_chunks('supervised learning', top_k=2, document_id=doc_one_id)
+
+        self.assertEqual(len(rag_hits), 1)
+        self.assertEqual(rag_hits[0].document_id, doc_two_id)
+        self.assertEqual(len(ml_hits), 1)
+        self.assertEqual(ml_hits[0].document_id, doc_one_id)
+
+    @patch('documents.services.embeddings.requests.post', side_effect=_mock_ollama_embed_response)
+    def test_incremental_indexing_prevents_duplicate_vectors_on_retry(self, mock_post):
+        pdf_file = SimpleUploadedFile(
+            'retry.pdf',
+            build_pdf_bytes(['Retrieval-Augmented Generation with FAISS.']),
+            content_type='application/pdf',
+        )
+
+        with override_settings(
+            MEDIA_ROOT=self.temp_media_dir,
+            VECTORSTORE_DIR=Path(self.temp_vectorstore_dir),
+        ):
+            res = self.client.post(
+                self.upload_url,
+                {'title': 'Retry Doc', 'file': pdf_file},
+                format='multipart',
+            )
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+            chunks = list(DocumentChunk.objects.filter(document_id=res.data['document']['id']))
+
+            # Retrying incremental indexing for the same chunks must add 0 duplicates.
+            retry_result = add_chunks_to_index(chunks)
+
+        self.assertEqual(retry_result.chunks_indexed, 0)
+        self.assertEqual(mock_post.call_count, 1)
+
+        mapping = json.loads(
+            (Path(self.temp_vectorstore_dir) / MAPPING_FILENAME).read_text(encoding='utf-8')
+        )
+        self.assertEqual(mapping['chunk_ids'], [c.id for c in chunks])
+
+    def test_upload_handles_embedding_failure_and_preserves_existing_index(self):
+        first_pdf = SimpleUploadedFile(
+            'first.pdf',
+            build_pdf_bytes(['Machine learning fundamentals.']),
+            content_type='application/pdf',
+        )
+        second_pdf = SimpleUploadedFile(
+            'second.pdf',
+            build_pdf_bytes(['Retrieval-Augmented Generation details.']),
+            content_type='application/pdf',
+        )
+
+        with (
+            override_settings(
+                MEDIA_ROOT=self.temp_media_dir,
+                VECTORSTORE_DIR=Path(self.temp_vectorstore_dir),
+            ),
+            patch('documents.services.embeddings.requests.post', side_effect=_mock_ollama_embed_response),
+        ):
+            first_res = self.client.post(
+                self.upload_url,
+                {'title': 'First Doc', 'file': first_pdf},
+                format='multipart',
+            )
+        self.assertEqual(first_res.status_code, status.HTTP_201_CREATED)
+
+        mapping_path = Path(self.temp_vectorstore_dir) / MAPPING_FILENAME
+        original_mapping = mapping_path.read_text(encoding='utf-8')
+
+        with (
+            override_settings(
+                MEDIA_ROOT=self.temp_media_dir,
+                VECTORSTORE_DIR=Path(self.temp_vectorstore_dir),
+            ),
+            patch(
+                'documents.services.embeddings.requests.post',
+                side_effect=requests.ConnectionError('Connection refused'),
+            ),
+        ):
+            second_res = self.client.post(
+                self.upload_url,
+                {'title': 'Second Doc', 'file': second_pdf},
+                format='multipart',
+            )
+
+        self.assertEqual(second_res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(second_res.data['document']['status'], Document.ProcessingStatus.FAILED)
+        self.assertIn('Could not connect to Ollama', second_res.data['error'])
+
+        # Text and chunks are preserved in MySQL for recovery via build_vector_index.
+        failed_doc = Document.objects.get(id=second_res.data['document']['id'])
+        self.assertEqual(failed_doc.status, Document.ProcessingStatus.FAILED)
+        self.assertEqual(failed_doc.chunks.count(), 1)
+
+        # Existing FAISS index and mapping remain intact.
+        self.assertEqual(mapping_path.read_text(encoding='utf-8'), original_mapping)
+
+    @patch('documents.services.embeddings.requests.post', side_effect=_mock_ollama_embed_response)
+    def test_incremental_upload_and_delete_stay_consistent(self, _mock_post):
+        doc_a_pdf = SimpleUploadedFile(
+            'doc_a.pdf',
+            build_pdf_bytes(['Retrieval-Augmented Generation with FAISS.']),
+            content_type='application/pdf',
+        )
+        doc_b_pdf = SimpleUploadedFile(
+            'doc_b.pdf',
+            build_pdf_bytes(['Natural language processing and tokenization.']),
+            content_type='application/pdf',
+        )
+
+        with override_settings(
+            MEDIA_ROOT=self.temp_media_dir,
+            VECTORSTORE_DIR=Path(self.temp_vectorstore_dir),
+        ):
+            res_a = self.client.post(
+                self.upload_url,
+                {'title': 'Doc A', 'file': doc_a_pdf},
+                format='multipart',
+            )
+            res_b = self.client.post(
+                self.upload_url,
+                {'title': 'Doc B', 'file': doc_b_pdf},
+                format='multipart',
+            )
+            doc_a_id = res_a.data['document']['id']
+            doc_b_id = res_b.data['document']['id']
+
+            delete_url = reverse('documents:document-detail', kwargs={'document_id': doc_a_id})
+            del_res = self.client.delete(delete_url)
+            self.assertEqual(del_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(del_res.data['removed_vectors_count'], 1)
+
+            remaining_hits = search_similar_chunks('Natural language processing', top_k=5)
+
+        self.assertEqual(len(remaining_hits), 1)
+        self.assertEqual(remaining_hits[0].document_id, doc_b_id)
 
     def test_upload_pdf_without_extractable_text_creates_no_chunks(self):
         blank_pdf_bytes = build_pdf_bytes([''])
@@ -275,30 +506,6 @@ class DocumentUploadAPITests(APITestCase):
         self.assertEqual(response.data['document']['chunk_count'], 0)
         self.assertEqual(Document.objects.count(), 1)
         self.assertEqual(DocumentChunk.objects.count(), 0)
-
-
-def _fake_topic_vector(text: str) -> list[float]:
-    """Return a deterministic 4D vector for mocked Ollama embedding tests."""
-    lowered = text.lower()
-    if 'rag' in lowered or 'retrieval' in lowered or 'faiss' in lowered:
-        return [1.0, 0.1, 0.0, 0.0]
-    if 'machine learning' in lowered or 'supervised' in lowered:
-        return [0.0, 1.0, 0.1, 0.0]
-    if 'natural language' in lowered or 'nlp' in lowered:
-        return [0.0, 0.1, 1.0, 0.0]
-    return [0.0, 0.0, 0.1, 1.0]
-
-
-def _mock_ollama_embed_response(url, json=None, timeout=60):
-    """Simulate Ollama `/api/embed` HTTP 200 responses without network calls."""
-    inputs = (json or {}).get('input', [])
-    response = MagicMock()
-    response.status_code = 200
-    response.json.return_value = {
-        'model': (json or {}).get('model', 'nomic-embed-text'),
-        'embeddings': [_fake_topic_vector(item) for item in inputs],
-    }
-    return response
 
 
 class EmbeddingServiceTests(TestCase):
@@ -582,3 +789,137 @@ class DocumentListAPITests(APITestCase):
         self.assertEqual(item['status'], Document.ProcessingStatus.COMPLETED)
         self.assertEqual(item['page_count'], 1)
         self.assertEqual(item['chunk_count'], 1)
+
+
+class DocumentDeleteAPITests(APITestCase):
+    """Test suite for DELETE /api/documents/<document_id>/."""
+
+    def setUp(self):
+        self.temp_media_dir = tempfile.mkdtemp()
+        self.temp_vectorstore_dir = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.temp_media_dir, ignore_errors=True)
+        shutil.rmtree(self.temp_vectorstore_dir, ignore_errors=True)
+
+    def _create_doc_with_chunks(self, title: str, filename: str, text: str) -> Document:
+        pdf_bytes = build_pdf_bytes([text])
+        uploaded = SimpleUploadedFile(filename, pdf_bytes, content_type='application/pdf')
+        with override_settings(MEDIA_ROOT=self.temp_media_dir):
+            document = Document.objects.create(
+                title=title,
+                file=uploaded,
+                status=Document.ProcessingStatus.COMPLETED,
+                page_count=1,
+                extracted_text=text,
+            )
+        DocumentChunk.objects.create(
+            document=document,
+            chunk_index=0,
+            page_number=1,
+            text=text,
+        )
+        return document
+
+    def test_delete_document_cleans_db_file_and_updates_faiss_index(self):
+        doc_one = self._create_doc_with_chunks(
+            'RAG Guide',
+            'rag.pdf',
+            'Retrieval-Augmented Generation uses FAISS vector search.',
+        )
+        doc_two = self._create_doc_with_chunks(
+            'ML Guide',
+            'ml.pdf',
+            'Machine learning includes supervised learning models.',
+        )
+
+        doc_one_file_path = Path(self.temp_media_dir) / doc_one.file.name
+        doc_two_file_path = Path(self.temp_media_dir) / doc_two.file.name
+        self.assertTrue(doc_one_file_path.exists())
+        self.assertTrue(doc_two_file_path.exists())
+
+        with (
+            override_settings(VECTORSTORE_DIR=Path(self.temp_vectorstore_dir)),
+            patch('documents.services.embeddings.requests.post', side_effect=_mock_ollama_embed_response),
+        ):
+            call_command('build_vector_index', stdout=StringIO())
+
+        delete_url = reverse('documents:document-detail', kwargs={'document_id': doc_one.id})
+        with override_settings(
+            MEDIA_ROOT=self.temp_media_dir,
+            VECTORSTORE_DIR=Path(self.temp_vectorstore_dir),
+        ):
+            response = self.client.delete(delete_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['deleted_document_id'], doc_one.id)
+        self.assertEqual(response.data['deleted_chunks_count'], 1)
+        self.assertEqual(response.data['removed_vectors_count'], 1)
+
+        # DB record, chunks, and PDF file for doc_one are removed; doc_two remains intact.
+        self.assertFalse(Document.objects.filter(id=doc_one.id).exists())
+        self.assertEqual(DocumentChunk.objects.filter(document_id=doc_one.id).count(), 0)
+        self.assertFalse(doc_one_file_path.exists())
+        self.assertTrue(Document.objects.filter(id=doc_two.id).exists())
+        self.assertTrue(doc_two_file_path.exists())
+
+        # FAISS mapping & search results must only include doc_two's chunks.
+        mapping = json.loads(
+            (Path(self.temp_vectorstore_dir) / MAPPING_FILENAME).read_text(encoding='utf-8')
+        )
+        expected_remaining_ids = list(
+            DocumentChunk.objects.filter(document=doc_two).values_list('id', flat=True)
+        )
+        self.assertEqual(mapping['chunk_ids'], expected_remaining_ids)
+
+        with (
+            override_settings(VECTORSTORE_DIR=Path(self.temp_vectorstore_dir)),
+            patch('documents.services.embeddings.requests.post', side_effect=_mock_ollama_embed_response),
+        ):
+            hits = search_similar_chunks('Retrieval-Augmented Generation FAISS', top_k=5)
+
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].document_id, doc_two.id)
+
+    def test_delete_last_indexed_document_removes_empty_faiss_files(self):
+        doc = self._create_doc_with_chunks(
+            'Only Doc',
+            'only.pdf',
+            'Retrieval-Augmented Generation with FAISS.',
+        )
+
+        with (
+            override_settings(VECTORSTORE_DIR=Path(self.temp_vectorstore_dir)),
+            patch('documents.services.embeddings.requests.post', side_effect=_mock_ollama_embed_response),
+        ):
+            call_command('build_vector_index', stdout=StringIO())
+
+        delete_url = reverse('documents:document-detail', kwargs={'document_id': doc.id})
+        with override_settings(
+            MEDIA_ROOT=self.temp_media_dir,
+            VECTORSTORE_DIR=Path(self.temp_vectorstore_dir),
+        ):
+            response = self.client.delete(delete_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse((Path(self.temp_vectorstore_dir) / INDEX_FILENAME).exists())
+        self.assertFalse((Path(self.temp_vectorstore_dir) / MAPPING_FILENAME).exists())
+
+        with (
+            override_settings(VECTORSTORE_DIR=Path(self.temp_vectorstore_dir)),
+            self.assertRaises(EmptyVectorIndexError),
+        ):
+            search_similar_chunks('FAISS', top_k=3)
+
+    def test_delete_document_returns_404_when_missing(self):
+        delete_url = reverse('documents:document-detail', kwargs={'document_id': 99999})
+        response = self.client.delete(delete_url)
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertIn('not found', response.data['error'].lower())
+
+    def test_delete_document_returns_400_on_invalid_id(self):
+        for bad_id in ('abc', '0'):
+            delete_url = reverse('documents:document-detail', kwargs={'document_id': bad_id})
+            response = self.client.delete(delete_url)
+            self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+            self.assertIn('positive integer', response.data['error'].lower())

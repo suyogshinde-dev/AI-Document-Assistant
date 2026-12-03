@@ -1,10 +1,12 @@
 import { useRef, useState } from 'react';
-import { uploadPdfDocument } from '../services/api';
+import { deleteDocument, uploadPdfDocument } from '../services/api';
+import ConfirmDialog from './ConfirmDialog';
 import {
   DocumentIcon,
   FolderIcon,
   LayersIcon,
   RefreshIcon,
+  TrashIcon,
   UploadBoxIcon,
   UploadCloudIcon,
 } from './Icons';
@@ -62,6 +64,7 @@ function UploadSection({
   documentsError = '',
   onRefreshDocuments,
   onDocumentUploaded,
+  onDocumentDeleted,
 }) {
   const fileInputRef = useRef(null);
 
@@ -70,6 +73,8 @@ function UploadSection({
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [feedback, setFeedback] = useState(null);
+  const [docToDelete, setDocToDelete] = useState(null);
+  const [deletingDocumentId, setDeletingDocumentId] = useState(null);
 
   function handleFileSelection(file) {
     if (!file) {
@@ -156,6 +161,37 @@ function UploadSection({
       });
     } finally {
       setIsUploading(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!docToDelete || deletingDocumentId !== null) {
+      return;
+    }
+
+    const targetDoc = docToDelete;
+    setDeletingDocumentId(targetDoc.id);
+    setFeedback(null);
+
+    try {
+      const result = await deleteDocument(targetDoc.id);
+      if (onDocumentDeleted) {
+        await onDocumentDeleted(targetDoc.id);
+      }
+      setDocToDelete(null);
+      setFeedback({
+        type: 'success',
+        message:
+          result?.message || `Document '${targetDoc.title}' deleted successfully.`,
+      });
+    } catch (error) {
+      setDocToDelete(null);
+      setFeedback({
+        type: 'error',
+        message: error.message || 'Failed to delete document.',
+      });
+    } finally {
+      setDeletingDocumentId(null);
     }
   }
 
@@ -280,7 +316,7 @@ function UploadSection({
             type="button"
             className="btn-refresh"
             onClick={() => onRefreshDocuments?.()}
-            disabled={isLoadingDocuments}
+            disabled={isLoadingDocuments || deletingDocumentId !== null}
             aria-label="Refresh uploaded documents list"
           >
             <RefreshIcon
@@ -306,52 +342,87 @@ function UploadSection({
           <ul className="document-list">
             {documents.map((doc) => {
               const isSelected = String(doc.id) === String(selectedDocumentId);
+              const isDeletingThis = deletingDocumentId === doc.id;
               const statusLabel = STATUS_LABELS[doc.status] || doc.status;
 
               return (
                 <li key={doc.id}>
-                  <button
-                    type="button"
+                  <div
                     className={`document-item${isSelected ? ' is-selected' : ''}`}
-                    onClick={() => onSelectDocument?.(String(doc.id))}
-                    aria-pressed={isSelected}
                   >
-                    <span className="pdf-file-badge" aria-hidden="true">
-                      PDF
-                    </span>
+                    <button
+                      type="button"
+                      className="document-select-area"
+                      onClick={() => onSelectDocument?.(String(doc.id))}
+                      aria-pressed={isSelected}
+                      disabled={isDeletingThis}
+                    >
+                      <span className="pdf-file-badge" aria-hidden="true">
+                        PDF
+                      </span>
 
-                    <div className="document-item-body">
-                      <div className="document-item-header">
-                        <span className="document-item-title">{doc.title}</span>
-                        <span
-                          className={`doc-status-badge doc-status-${doc.status}`}
-                        >
-                          {statusLabel}
-                        </span>
+                      <div className="document-item-body">
+                        <div className="document-item-header">
+                          <span className="document-item-title">{doc.title}</span>
+                          <span
+                            className={`doc-status-badge doc-status-${doc.status}`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+
+                        <div className="document-item-meta">
+                          <span className="meta-stat">
+                            <DocumentIcon className="icon-xs" />
+                            <span>Pages: {doc.page_count}</span>
+                          </span>
+                          <span className="meta-stat">
+                            <LayersIcon className="icon-xs" />
+                            <span>Chunks: {doc.chunk_count}</span>
+                          </span>
+                        </div>
+
+                        {doc.error_message && (
+                          <p className="document-item-note">{doc.error_message}</p>
+                        )}
                       </div>
+                    </button>
 
-                      <div className="document-item-meta">
-                        <span className="meta-stat">
-                          <DocumentIcon className="icon-xs" />
-                          <span>Pages: {doc.page_count}</span>
-                        </span>
-                        <span className="meta-stat">
-                          <LayersIcon className="icon-xs" />
-                          <span>Chunks: {doc.chunk_count}</span>
-                        </span>
-                      </div>
-
-                      {doc.error_message && (
-                        <p className="document-item-note">{doc.error_message}</p>
+                    <button
+                      type="button"
+                      className="btn-delete-doc"
+                      onClick={() => setDocToDelete(doc)}
+                      disabled={deletingDocumentId !== null}
+                      aria-label={`Delete ${doc.title}`}
+                      title={`Delete ${doc.title}`}
+                    >
+                      {isDeletingThis ? (
+                        <span className="spinner spinner-danger" aria-hidden="true" />
+                      ) : (
+                        <TrashIcon className="icon-xs" />
                       )}
-                    </div>
-                  </button>
+                    </button>
+                  </div>
                 </li>
               );
             })}
           </ul>
         )}
       </div>
+
+      <ConfirmDialog
+        isOpen={Boolean(docToDelete)}
+        title="Delete Document?"
+        message={
+          docToDelete
+            ? `Are you sure you want to delete "${docToDelete.title}"? This will permanently remove the PDF file, its extracted chunks, and its FAISS search index entries.`
+            : ''
+        }
+        confirmLabel="Delete Document"
+        isConfirming={deletingDocumentId !== null}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDocToDelete(null)}
+      />
     </aside>
   );
 }

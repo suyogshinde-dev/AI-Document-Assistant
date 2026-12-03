@@ -113,3 +113,30 @@ export async function askDocumentQuestion({ question, documentId = null, topK = 
     'Chat request'
   );
 }
+
+/**
+ * Fetch 2 document-specific suggested questions plus the permanent summary chip.
+ */
+export async function fetchSuggestedQuestions(documentId = null) {
+  const query =
+    documentId !== null && documentId !== ''
+      ? `?document_id=${encodeURIComponent(documentId)}`
+      : '';
+
+  return requestJson(
+    `${API_BASE_URL}/api/chat/suggestions/${query}`,
+    { method: 'GET' },
+    'Loading suggestions'
+  );
+}
+
+/**
+ * Delete a document, its chunks, PDF file, and FAISS index entries via DELETE /api/documents/<id>/.
+ */
+export async function deleteDocument(documentId) {
+  return requestJson(
+    `${API_BASE_URL}/api/documents/${encodeURIComponent(documentId)}/`,
+    { method: 'DELETE' },
+    'Delete document'
+  );
+}

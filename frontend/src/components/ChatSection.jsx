@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { askDocumentQuestion } from '../services/api';
+import { askDocumentQuestion, fetchSuggestedQuestions } from '../services/api';
 import {
   BookIcon,
   BotIcon,
@@ -11,10 +11,11 @@ import {
 } from './Icons';
 import SourceCitations from './SourceCitations';
 
-const SAMPLE_QUESTIONS = [
-  'How does Retrieval-Augmented Generation work?',
-  'What is Machine Learning?',
-  'Summarize this document',
+const PERMANENT_SUGGESTION = 'Summarize this document';
+const FALLBACK_SUGGESTIONS = [
+  'What are the main topics covered in this document?',
+  'What key concepts or terms are explained here?',
+  PERMANENT_SUGGESTION,
 ];
 
 function formatTimestamp(date) {
@@ -31,12 +32,61 @@ function ChatSection({
   const [messages, setMessages] = useState([]);
   const [isAsking, setIsAsking] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [suggestedQuestions, setSuggestedQuestions] = useState(FALLBACK_SUGGESTIONS);
+  const [isLoadingSuggestions, setIsLoadingSuggestions] = useState(false);
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isAsking]);
+
+  useEffect(() => {
+    if (isLoadingDocuments) {
+      return;
+    }
+
+    if (documents.length === 0 && !selectedDocumentId) {
+      setSuggestedQuestions(FALLBACK_SUGGESTIONS);
+      setIsLoadingSuggestions(false);
+      return;
+    }
+
+    let isCancelled = false;
+
+    async function loadSuggestions() {
+      setIsLoadingSuggestions(true);
+      try {
+        const data = await fetchSuggestedQuestions(selectedDocumentId || null);
+        if (isCancelled) {
+          return;
+        }
+        const received = Array.isArray(data?.suggestions) ? data.suggestions : [];
+        const dynamicOnly = received.filter(
+          (item) => item && item.toLowerCase() !== PERMANENT_SUGGESTION.toLowerCase()
+        );
+        const nextList =
+          dynamicOnly.length > 0
+            ? [...dynamicOnly.slice(0, 2), PERMANENT_SUGGESTION]
+            : FALLBACK_SUGGESTIONS;
+        setSuggestedQuestions(nextList);
+      } catch {
+        if (!isCancelled) {
+          setSuggestedQuestions(FALLBACK_SUGGESTIONS);
+        }
+      } finally {
+        if (!isCancelled) {
+          setIsLoadingSuggestions(false);
+        }
+      }
+    }
+
+    loadSuggestions();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [selectedDocumentId, documents.length, isLoadingDocuments]);
 
   async function submitQuestion(rawQuestion) {
     const trimmed = rawQuestion.trim();
@@ -147,7 +197,7 @@ function ChatSection({
           <span>Try these questions:</span>
         </span>
         <div className="sample-prompts" aria-label="Suggested questions">
-          {SAMPLE_QUESTIONS.map((sample) => (
+          {suggestedQuestions.map((sample) => (
             <button
               key={sample}
               type="button"
@@ -157,6 +207,11 @@ function ChatSection({
               {sample}
             </button>
           ))}
+          {isLoadingSuggestions && (
+            <span className="suggestions-refreshing-note" aria-live="polite">
+              Updating...
+            </span>
+          )}
         </div>
       </div>
 

@@ -15,6 +15,8 @@ from chat.services.rag import (
     NoRelevantContextError,
     answer_question,
 )
+from chat.services.suggestions import generate_suggested_questions
+from documents.models import Document
 from documents.services.embeddings import (
     EmbeddingModelNotFoundError,
     EmbeddingServiceError,
@@ -111,6 +113,49 @@ class AskQuestionView(APIView):
                 'model': rag_result.model,
                 'sources_count': len(rag_result.sources),
                 'sources': SourceReferenceSerializer(rag_result.sources, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class SuggestedQuestionsView(APIView):
+    """Return 2 document-specific suggested questions plus the permanent summary prompt."""
+
+    def get(self, request):
+        raw_doc_id = request.query_params.get('document_id')
+        document = None
+
+        if raw_doc_id not in (None, ''):
+            try:
+                doc_id = int(raw_doc_id)
+                if doc_id < 1:
+                    raise ValueError
+            except ValueError:
+                return Response(
+                    {
+                        'message': 'Invalid document_id parameter.',
+                        'error': 'document_id must be a positive integer.',
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            try:
+                document = Document.objects.get(id=doc_id)
+            except Document.DoesNotExist:
+                return Response(
+                    {
+                        'message': 'Requested document was not found.',
+                        'error': f'Document with id {doc_id} was not found.',
+                    },
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+        suggestions, used_fallback = generate_suggested_questions(document=document)
+        return Response(
+            {
+                'document_id': document.id if document else None,
+                'suggestions': suggestions,
+                'used_fallback': used_fallback,
             },
             status=status.HTTP_200_OK,
         )
